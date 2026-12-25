@@ -460,3 +460,100 @@ class Test_gib(NoAuthTestCase):
         assert not g._nodes.y.isna().any(), "group_in_a_box_layout produced NaN y coordinates"
         # Should have 6 unique nodes
         assert len(g._nodes) == 6
+
+    def test_gib_pd_preserves_reserved_user_columns(self):
+        from graphistry.layout.gib.partitioned_layout import partitioned_layout
+        from graphistry.layout.gib.treemap import treemap
+
+        ids = MIXED_SIZES_NODES['id']
+        nodes = pd.DataFrame({
+            'index': ids,
+            'partition': MIXED_SIZES_NODES['partition'],
+            'degree': [100 + i for i in ids],
+            'degree_in': [200 + i for i in ids],
+            'degree_out': [300 + i for i in ids],
+            'id_count': [400 + i for i in ids],
+            'degree_max': [500 + i for i in ids],
+            'dx': [10.0 + i for i in ids],
+            'dy': [20.0 + i for i in ids],
+            'x_min': [30.0 + i for i in ids],
+            'y_min': [40.0 + i for i in ids],
+            'ox': [50.0 + i for i in ids],
+            'oy': [60.0 + i for i in ids],
+            'odx': [70.0 + i for i in ids],
+            'ody': [80.0 + i for i in ids],
+        })
+        edges = pd.DataFrame(MIXED_SIZES_EDGES)
+        expected = nodes.set_index('index')
+
+        lg = LGFull()
+        g0 = lg.nodes(nodes, 'index').edges(edges, 's', 'd')
+        offsets = treemap(g0, x=0, y=0, w=None, h=None, partition_key='partition', engine=Engine.PANDAS)
+
+        for label, run in (
+            ('bulk_mode=True', lambda: partitioned_layout(
+                g0, partition_offsets=offsets, partition_key='partition',
+                layout_alg=grid_layout, bulk_mode=True, engine=Engine.PANDAS,
+            )),
+            ('bulk_mode=False', lambda: partitioned_layout(
+                g0, partition_offsets=offsets, partition_key='partition',
+                layout_alg=grid_layout, bulk_mode=False, engine=Engine.PANDAS,
+            )),
+            ('group_in_a_box_layout', lambda: g0.group_in_a_box_layout(
+                partition_key='partition', layout_alg=grid_layout, encode_colors=False,
+            )),
+        ):
+            with self.subTest(path=label):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=FutureWarning)
+                    g = run()
+
+                out = g._nodes.set_index('index').loc[expected.index]
+                assert not g._nodes.x.isna().any()
+                assert not g._nodes.y.isna().any()
+                for col in expected.columns:
+                    assert col in out.columns, f"missing user column {col}"
+                    assert out[col].tolist() == expected[col].tolist(), f"column {col} was modified"
+                for col in g._nodes.columns:
+                    assert not str(col).startswith('__gib_'), f"leaked scratch column {col}"
+
+    @pytest.mark.skipif(not CUDF_LANE, reason="cudf tests need TEST_CUDF=1")
+    def test_gib_cudf_preserves_reserved_user_columns(self):
+        import cudf
+        from graphistry.layout.gib.partitioned_layout import partitioned_layout
+        from graphistry.layout.gib.treemap import treemap
+
+        ids = MIXED_SIZES_NODES['id']
+        pdf = pd.DataFrame({
+            'index': ids,
+            'partition': MIXED_SIZES_NODES['partition'],
+            'degree': [100 + i for i in ids],
+            'dx': [10.0 + i for i in ids],
+            'x_min': [30.0 + i for i in ids],
+            'ox': [50.0 + i for i in ids],
+        })
+        nodes = cudf.DataFrame(pdf)
+        edges = cudf.DataFrame(MIXED_SIZES_EDGES)
+        expected = pdf.set_index('index')
+
+        lg = LGFull()
+        g0 = lg.nodes(nodes, 'index').edges(edges, 's', 'd')
+        offsets = treemap(g0, x=0, y=0, w=None, h=None, partition_key='partition', engine=Engine.CUDF)
+        for bulk_mode in (True, False):
+            with self.subTest(bulk_mode=bulk_mode):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=FutureWarning)
+                    g = partitioned_layout(
+                        g0,
+                        partition_offsets=offsets,
+                        partition_key='partition',
+                        layout_alg=grid_layout,
+                        bulk_mode=bulk_mode,
+                        engine=Engine.CUDF,
+                    )
+
+                out = g._nodes.to_pandas().set_index('index').loc[expected.index]
+                for col in expected.columns:
+                    assert col in out.columns
+                    assert out[col].tolist() == expected[col].tolist()
+
